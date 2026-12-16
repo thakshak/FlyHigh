@@ -32,14 +32,22 @@ cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text 
 ```
 
 Modes: dry-run (the default), background, guide (explain, point and draw;
-the client refuses every acting command itself) and drive (needs the app's
-consent flow, so the headless binaries refuse it).
+the client refuses every acting command itself) and drive. The Windows binary refuses drive (it needs the app's consent
+flow). The Linux binary asks for drive consent itself, on the terminal that
+started it (see below).
 
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME|pid:N]
 ```
+
+`--mode drive` moves the real pointer and types on the real keyboard. Before
+the first frame, the client says what it shares and how to stop, then asks you
+to type `drive` on its controlling terminal (`/dev/tty`, never stdin, so a
+piped request or another program cannot answer for you). Anything else, or no
+terminal, cancels the run. Drive also needs a working stop monitor, like
+background mode. There is no flag that skips the prompt.
 
 | Part | X11 | Wayland |
 |---|---|---|

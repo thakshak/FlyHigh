@@ -27,9 +27,19 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// The person agreed to drive mode for this run, at the client's own
+    /// consent prompt ([`drive_consent`]). Never set from a flag.
+    pub drive_consent: bool,
 }
 
+/// [`parse_args_with`] for a client that has no drive consent flow: drive is refused.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_with(args, false)
+}
+
+/// The shared command line. `drive_ok` is true only for a client that asks the
+/// person for consent itself before a drive run starts (the Linux client).
+pub fn parse_args_with(args: &[String], drive_ok: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -37,6 +47,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        drive_consent: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -52,15 +63,16 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    // TODO(drive, Windows): drive stays refused on Windows until (1) a consent
+    // flow exists there and (2) the drive fixes from the #55 review have run
+    // on a real Windows desktop: held keys left out of the modifier guard and
+    // released on Esc twice, takeover, a cut-short SendInput and exit
+    // (plan::Held, Input::release_all, Client's Drop); takeover firing while a
+    // batch runs (Client::poll_user before every command); drive points and
+    // keys refused outside the target in Private mode (keys::require_on_target).
+    // The Linux client passes drive_ok: it asks for consent on the terminal
+    // (ask_drive_consent) and refuses drive without a stop monitor.
+    if a.mode == Mode::Drive && !drive_ok {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
@@ -71,6 +83,42 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 
 pub const USAGE: &str =
     "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+
+/// The word the person types to agree to a drive run.
+pub const DRIVE_CONSENT_WORD: &str = "drive";
+
+/// Ask the person, on their own terminal, to agree to drive mode for this run.
+/// `disclosure` says what is shared; `stop` says how the person takes back
+/// control or stops the run on this machine. Only the exact word
+/// [`DRIVE_CONSENT_WORD`] agrees; an empty line, anything else or end of input
+/// refuses. The caller reads from the controlling terminal, never from stdin,
+/// so a piped request (or a model) cannot answer for the person.
+pub fn ask_drive_consent(
+    disclosure: &str,
+    stop: &str,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let prompt = format!(
+        "{disclosure}\n\
+         Drive mode moves your real pointer and types on your real keyboard until the task ends.\n\
+         {}\n\
+         Type {DRIVE_CONSENT_WORD} and press Enter to allow it for this run, or anything else to cancel: ",
+        stop
+    );
+    out.write_all(prompt.as_bytes())
+        .and_then(|_| out.flush())
+        .map_err(|e| format!("could not ask for drive consent: {e}"))?;
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| format!("could not read drive consent: {e}"))?;
+    if line.trim() == DRIVE_CONSENT_WORD {
+        Ok(())
+    } else {
+        Err("drive mode cancelled: consent was not given".into())
+    }
+}
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -167,6 +215,7 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && a.drive_consent;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -324,6 +373,9 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let drive = parse_args_with(&s(&["--mode", "drive"]), true).unwrap();
+        assert_eq!(drive.mode, Mode::Drive);
+        assert!(!drive.drive_consent, "parsing never grants consent");
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(
@@ -333,5 +385,26 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn drive_consent_needs_the_exact_word() {
+        let ask = |answer: &str| {
+            let mut out = Vec::new();
+            let r = ask_drive_consent(
+                "Sharing your full screen.",
+                "Esc twice stops everything.",
+                &mut answer.as_bytes(),
+                &mut out,
+            );
+            let shown = String::from_utf8(out).unwrap();
+            assert!(shown.contains("Sharing your full screen.") && shown.contains("Esc twice"));
+            r
+        };
+        assert!(ask("drive\n").is_ok());
+        assert!(ask("  drive  \n").is_ok());
+        for refused in ["", "\n", "y\n", "yes\n", "Drive\n", "drive please\n"] {
+            assert!(ask(refused).is_err(), "{refused:?} must not agree");
+        }
     }
 }

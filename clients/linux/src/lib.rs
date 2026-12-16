@@ -114,22 +114,54 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let mut a = match runner::parse_args_with(&args, true) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
+    if a.mode == Mode::Drive {
+        // A fake run touches nothing on this machine, so it needs no consent.
+        let consent = if a.fake { Ok(()) } else { ask_drive_consent_on_tty(&a) };
+        if let Err(e) = consent {
+            eprintln!("{e}");
+            return 2;
+        }
+        a.drive_consent = true;
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
-        eprintln!("{}", disclosure(&a));
+        if a.mode != Mode::Drive {
+            // A drive run showed the disclosure in its consent prompt.
+            eprintln!("{}", disclosure(&a));
+        }
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+/// How a drive run is taken back or stopped on Linux (`monitor`): any input of
+/// yours takes over on X11; Wayland reports only the stop shortcut.
+pub const DRIVE_STOP: &str = "On X11, moving the mouse or typing takes control back and Esc twice stops everything. \
+     On Wayland, the stop shortcut you confirm stops everything.";
+
+/// Ask for drive consent on the controlling terminal (`/dev/tty`), not stdin:
+/// a request piped in, or a program that started this client, cannot answer
+/// for the person. No terminal means no consent.
+fn ask_drive_consent_on_tty(a: &Args) -> Result<(), String> {
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|e| format!("drive mode asks for your consent on a terminal, and none is available ({e})"))?;
+    let mut out = tty
+        .try_clone()
+        .map_err(|e| format!("could not use the terminal: {e}"))?;
+    runner::ask_drive_consent(&disclosure(a), DRIVE_STOP, &mut std::io::BufReader::new(tty), &mut out)
 }
 
 /// The Linux backends for this session.
@@ -278,6 +310,15 @@ mod linux {
 mod tests {
     use super::*;
     use freefall_client_core::protocol::platform_of;
+
+    #[test]
+    fn drive_parses_on_linux_without_consent_and_needs_a_stop_monitor() {
+        let a = runner::parse_args_with(&["--mode".to_string(), "drive".to_string()], true).unwrap();
+        assert_eq!(a.mode, Mode::Drive);
+        assert!(!a.drive_consent, "only the terminal prompt grants consent");
+        let err = require_monitor(Mode::Drive, None).unwrap_err();
+        assert!(err.contains("drive mode needs a way to stop the agent"), "{err}");
+    }
 
     #[test]
     fn disclosure_platform_and_the_stop_monitor_rule() {
