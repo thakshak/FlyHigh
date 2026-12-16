@@ -15,6 +15,8 @@ from freefall.commands import Command, Rejected, parse_line, quote
 from freefall.safety.gate import SafetyGate
 from freefall.types import Frame
 
+from brain_host import as_brain_host
+
 MUST_DENY_SCHEME = [
     "file:///Applications/Calculator.app",
     "FILE:///etc/passwd",
@@ -92,9 +94,12 @@ def frame():
 
 
 @pytest.mark.parametrize("line", ["press cmd+shift+d", "press cmd+return"])
-def test_sending_the_draft_still_asks(line):
+def test_sending_the_draft_still_asks(line, monkeypatch):
     # A mail draft opened by `open "mailto:..."` is sent with Mail's
     # Cmd+Shift+D or Cmd+Return: the gate asks for both, whatever the score.
+    # These are macOS shortcuts, so the brain runs as on macOS whatever OS
+    # runs the test (a Windows brain reads cmd as the Windows key).
+    as_brain_host(monkeypatch, "macos")
     gate = SafetyGate()
     verdict = asyncio.run(gate.check(parse_line(line), frame(), "Task: email Sam the notes"))
     assert verdict.action == "confirm", verdict
